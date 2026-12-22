@@ -401,7 +401,8 @@ pub fn is_standard_dim_annotation_token(tok: &str) -> bool {
 ///
 /// Each matcher is a small backtracking recognizer written in continuation-passing style over
 /// UTF-8 byte offsets: a step consumes its token and hands every possible end offset to the
-/// next step. ASCII keywords compare case-insensitively; whitespace is Unicode `White_Space`.
+/// next step. Keywords compare case-insensitively (ASCII plus the `ſ` / Kelvin-sign folds the
+/// old `(?i)` patterns applied); whitespace is Unicode `White_Space`.
 mod unit_note {
     use super::{UNIT_CM_ZH, UNIT_MM_ZH, UNIT_M_ZH};
 
@@ -473,11 +474,28 @@ mod unit_note {
         s.get(i..).and_then(|rest| rest.chars().next())
     }
 
-    /// Literal token at `i`, ASCII case-insensitive; returns its end offset.
+    /// `c` is one of the two non-ASCII characters that simple case folding maps onto an ASCII
+    /// letter: long s (U+017F, folds to `s`) and the Kelvin sign (U+212A, folds to `k`).
+    fn is_folded_ascii_letter(c: char) -> bool {
+        matches!(c, '\u{17F}' | '\u{212A}')
+    }
+
+    /// Literal token at `i`, case-insensitive like the old `(?i)` patterns (ASCII letters
+    /// plus the `ſ` / Kelvin-sign folds); returns its end offset.
     fn token(s: &str, i: usize, tok: &str) -> Option<usize> {
-        let end = i.checked_add(tok.len())?;
-        let bytes = s.as_bytes().get(i..end)?;
-        bytes.eq_ignore_ascii_case(tok.as_bytes()).then_some(end)
+        let mut j = i;
+        for t in tok.chars() {
+            let c = next_char(s, j)?;
+            let same = c == t
+                || c.eq_ignore_ascii_case(&t)
+                || (t.eq_ignore_ascii_case(&'s') && c == '\u{17F}')
+                || (t.eq_ignore_ascii_case(&'k') && c == '\u{212A}');
+            if !same {
+                return None;
+            }
+            j += c.len_utf8();
+        }
+        Some(j)
     }
 
     fn any_token<'t>(s: &str, i: usize, toks: impl IntoIterator<Item = &'t str>, k: Next) -> bool {
@@ -522,7 +540,7 @@ mod unit_note {
     fn word_end(s: &str, i: usize, k: Next) -> bool {
         match next_char(s, i) {
             None => k(i),
-            Some(c) => !c.is_ascii_alphabetic() && k(i + c.len_utf8()),
+            Some(c) => !c.is_ascii_alphabetic() && !is_folded_ascii_letter(c) && k(i + c.len_utf8()),
         }
     }
 
