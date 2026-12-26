@@ -88,9 +88,31 @@ struct EmitCtx {
     /// Upper-cased linetype name -> its `d.linetype(...)` call, empty when it
     /// cannot be rebuilt (see `layer_linetype_opt`).
     linetype_defs: Vec<(String, String)>,
+    /// Upper-cased text style name -> whether `d.textStyle(...)` rebuilds it.
+    text_styles: HashMap<String, bool>,
 }
 
 impl EmitCtx {
+    /// `style` option for TEXT and MTEXT. Standard needs none. A style that
+    /// cannot be rebuilt is left out, so the text falls back to Standard, and
+    /// is counted in loss_report.
+    fn text_style_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
+        let name = match e {
+            EntityType::Text(t) => t.style.trim(),
+            EntityType::MText(m) => m.style.trim(),
+            _ => return String::new(),
+        };
+        if name.is_empty() || name.eq_ignore_ascii_case("standard") {
+            return String::new();
+        }
+        if self.text_styles.get(&name.to_ascii_uppercase()) == Some(&true) {
+            let stored = doc.text_styles.get(name).map_or(name, |s| s.name.as_str());
+            return format!(", style: {}", js_str(stored));
+        }
+        self.skip("TEXT_STYLE");
+        String::new()
+    }
+
     /// `linetype` option for an object that sets its own linetype. ByLayer
     /// needs none. A linetype that cannot be rebuilt is left out, so the object
     /// falls back to its layer's linetype, and is counted in loss_report.
@@ -309,10 +331,10 @@ pub(super) fn emit_curve_js(
     e: &EntityType,
     target: &str,
     layer: &str,
-    linetype_opt: &str,
+    props_opt: &str,
     code: &mut String,
 ) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + props_opt;
     let layer_opt = format!("{{ layer: {}{color_opt} }}", js_str(layer));
     match e {
         EntityType::Line(l) => {
@@ -540,8 +562,9 @@ pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
     }
 }
 
-fn emit_text_js(e: &EntityType, target: &str, layer: &str, linetype_opt: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + linetype_opt;
+/// `props_opt` carries the object's own linetype and, for text, its style.
+fn emit_text_js(e: &EntityType, target: &str, layer: &str, props_opt: &str, code: &mut String) -> Result<bool, &'static str> {
+    let color_opt = fmt_color_opt(explicit_entity_aci(e.common())) + fmt_lineweight_opt(e.common().line_weight).as_str() + props_opt;
     match e {
         EntityType::Text(t) => {
             let (x, y) = crate::text_anchor_ocs(t);
@@ -940,20 +963,70 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
     EmittedLayers { json: layers_json, map: layer_map, lost_linetypes, linetype_defs }
 }
 
-/// Linetype names set by the objects that will be emitted: the visible
-/// entities and the members of the blocks they insert.
-fn entity_linetype_names<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]) -> Vec<&'a str> {
-    let mut names: Vec<&str> = entities.iter().map(|e| e.common().linetype.as_str()).collect();
+/// The objects that will be emitted: the visible entities and the members of
+/// the blocks they insert.
+fn emitted_objects<'a>(doc: &'a CadDocument, entities: &[&'a EntityType]) -> Vec<&'a EntityType> {
+    let mut all = entities.to_vec();
     let referenced: HashSet<String> = entities
         .iter()
         .filter_map(|e| cad_kernel::as_insert(e).map(|ins| ins.block_name.to_ascii_lowercase()))
         .collect();
     for br in doc.block_records.iter().filter(|br| referenced.contains(&br.name.to_ascii_lowercase())) {
-        names.extend(br.entity_handles.iter().filter_map(|&h| doc.get_entity(h)).map(|e| e.common().linetype.as_str()));
+        all.extend(br.entity_handles.iter().filter_map(|&h| doc.get_entity(h)));
     }
+    all
+}
+
+/// Linetype names set by the objects that will be emitted.
+fn entity_linetype_names<'a>(objects: &[&'a EntityType]) -> Vec<&'a str> {
+    let mut names: Vec<&str> = objects.iter().map(|e| e.common().linetype.as_str()).collect();
     names.sort_unstable();
     names.dedup();
     names
+}
+
+/// The `d.textStyle(...)` call that recreates a text style, or `None` when the
+/// style is missing or the call would not hold it (no SHX font file, a bad
+/// name or width factor).
+pub(super) fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
+    let st = doc.text_styles.get(name)?;
+    let text_ok = |s: &str| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control);
+    let name_ok = text_ok(&st.name) && st.name.encode_utf16().count() <= 255 && !st.name.contains(is_forbidden_cad_char);
+    let width = quantize_for_fmt(st.width_factor).filter(|w| *w > 0.0)?;
+    if !name_ok || !text_ok(&st.font_file) || !(st.big_font_file.is_empty() || text_ok(&st.big_font_file)) {
+        return None;
+    }
+    let mut opts = format!("font_file: {}", js_str(&st.font_file));
+    if !st.big_font_file.is_empty() {
+        let _ = write!(opts, ", bigfont_file: {}", js_str(&st.big_font_file));
+    }
+    if width != 1.0 {
+        let _ = write!(opts, ", width_factor: {}", fmt_num(width));
+    }
+    Some(format!("d.textStyle({}, {{ {opts} }});", js_str(&st.name)))
+}
+
+/// Defines each text style the emitted TEXT and MTEXT use, other than
+/// Standard, and returns which of them were rebuilt.
+fn emit_text_styles(doc: &CadDocument, objects: &[&EntityType], code: &mut String) -> HashMap<String, bool> {
+    let mut styles: HashMap<String, bool> = HashMap::new();
+    for e in objects {
+        let name = match e {
+            EntityType::Text(t) => t.style.trim(),
+            EntityType::MText(m) => m.style.trim(),
+            _ => continue,
+        };
+        let key = name.to_ascii_uppercase();
+        if name.is_empty() || key == "STANDARD" || styles.contains_key(&key) {
+            continue;
+        }
+        let def = text_style_def_js(doc, name);
+        if let Some(def) = &def {
+            let _ = writeln!(code, "{def}");
+        }
+        styles.insert(key, def.is_some());
+    }
+    styles
 }
 
 fn emit_referenced_blocks(
@@ -990,7 +1063,7 @@ fn emit_referenced_blocks(
         for &h in &br.entity_handles {
             let Some(ent) = doc.get_entity(h) else { continue };
             let layer = ctx.safe_layer(&ent.common().layer);
-            let lt = ctx.entity_linetype_opt(doc, ent.common());
+            let lt = ctx.entity_linetype_opt(doc, ent.common()) + ctx.text_style_opt(doc, ent).as_str();
             // Keep a specific reason (e.g. "Circle(tilted_ocs)") when a member
             // is refused, so loss_report says why it was dropped.
             let mut refused: Option<&'static str> = None;
@@ -1071,7 +1144,7 @@ fn emit_single_entity(
                 apply_json_color(&mut rec, color);
                 list.push(rec);
             }
-            let lt = ctx.entity_linetype_opt(doc, c);
+            let lt = ctx.entity_linetype_opt(doc, c) + ctx.text_style_opt(doc, e).as_str();
             match emit_text_js(e, "d", &safe_layer, &lt, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("Text(invalid)"),
@@ -1088,7 +1161,7 @@ fn emit_single_entity(
                 apply_json_color(&mut rec, color);
                 list.push(rec);
             }
-            let lt = ctx.entity_linetype_opt(doc, c);
+            let lt = ctx.entity_linetype_opt(doc, c) + ctx.text_style_opt(doc, e).as_str();
             match emit_text_js(e, "d", &safe_layer, &lt, code) {
                 Ok(true) => ctx.emitted_count += 1,
                 _ => ctx.skip("MText(invalid)"),
@@ -1438,8 +1511,14 @@ pub(super) fn decompile_document_with_opts(
             !c.invisible && (opts.include_hidden || !scene.is_layer_hidden(&c.layer))
         })
         .collect();
-    let entity_linetypes = entity_linetype_names(doc, &visible_entities);
+    let objects = emitted_objects(doc, &visible_entities);
+    let entity_linetypes = entity_linetype_names(&objects);
     let layers = emit_layers(doc, scene, &mut code, opts.include_code, &entity_linetypes);
+    let mut style_code = String::new();
+    let text_styles = emit_text_styles(doc, &objects, &mut style_code);
+    if opts.include_code {
+        code.push_str(&style_code);
+    }
     let (layers_json, layer_map, lost_linetypes) = (layers.json, layers.map, layers.lost_linetypes);
 
     let mut ctx = EmitCtx {
@@ -1450,6 +1529,7 @@ pub(super) fn decompile_document_with_opts(
         skipped_count: 0,
         emitted_count: 0,
         linetype_defs: layers.linetype_defs,
+        text_styles,
     };
     for _ in 0..lost_linetypes {
         ctx.skip("LAYER_LINETYPE");
